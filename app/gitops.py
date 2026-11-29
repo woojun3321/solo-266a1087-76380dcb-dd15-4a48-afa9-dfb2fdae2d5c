@@ -7,9 +7,16 @@ repositories alike.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 from dataclasses import dataclass, field
+
+# Promotion credentials are kept as refs inside the repository itself, so they
+# survive service restarts even when queue-state persistence is disabled. The
+# trailing slash matters: startup cleanup removes "refs/merge-queue/" (active
+# candidate refs) and must never touch "refs/merge-queue-promoted/".
+CREDENTIAL_PREFIX = "refs/merge-queue-promoted/"
 
 _IDENTITY_ENV = {
     "GIT_AUTHOR_NAME": "merge-queue",
@@ -67,6 +74,30 @@ async def is_ancestor(repo: str, old: str, new: str) -> bool:
     raise GitError(("merge-base", "--is-ancestor", old, new), code, err)
 
 
+async def first_parent_chain(repo: str, tip: str, stop: str | None = None) -> list[str]:
+    """Commits on the first-parent chain of `tip`, newest first.
+
+    With `stop`, traversal excludes `stop` and everything before it; `stop`
+    itself must be reachable from `tip` along first parents (the caller checks
+    that separately so it can reject ambiguous queries).
+    """
+    args = ["rev-list", "--first-parent", tip]
+    if stop is not None:
+        args.append(f"^{stop}")
+    out = await git(repo, *args)
+    return [line for line in out.splitlines() if line]
+
+
+async def is_first_parent_ancestor(repo: str, old: str, new: str) -> bool:
+    """True when `old` is on the first-parent chain of `new`."""
+    return old in set(await first_parent_chain(repo, new))
+
+
+async def read_ref(repo: str, ref: str) -> str | None:
+    code, out, _ = await _run(repo, "rev-parse", "--verify", "--quiet", ref)
+    return out.strip() if code == 0 else None
+
+
 @dataclass
 class MergeResult:
     tree: str | None
@@ -109,6 +140,80 @@ async def update_ref(repo: str, ref: str, new: str, old: str | None = None) -> b
     args = ["update-ref", ref, new] + ([old] if old else [])
     code, _, _ = await _run(repo, *args)
     return code == 0
+
+
+async def _hash_object(repo: str, content: bytes) -> str:
+    proc = await asyncio.create_subprocess_exec(
+        "git", "-C", repo, "hash-object", "-w", "--stdin",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env={k: v for k, v in os.environ.items() if k not in _STRIP_ENV},
+    )
+    out, err = await proc.communicate(content)
+    if proc.returncode != 0:
+        raise GitError(("hash-object", "-w", "--stdin"), proc.returncode, err.decode("utf-8", "replace"))
+    return out.decode().strip()
+
+
+async def promote_with_credential(
+    repo: str,
+    main_ref: str,
+    candidate: str,
+    expected_main: str,
+    credential_ref: str,
+    credential: dict,
+) -> str:
+    """Advance `main_ref` to `candidate` and record a credential, atomically.
+
+    Both ref updates go through one `git update-ref --stdin` transaction:
+    either main advances *and* the credential ref is written, or neither
+    happens. Returns one of:
+
+    - ``"promoted"``: main advanced and the credential was recorded.
+    - ``"main_moved"``: the compare-and-swap lost because main is no longer
+      `expected_main` (an external push, possibly to the very same candidate).
+      Nothing was written, so this report earns no credential.
+    - ``"credential_failed"``: main still is `expected_main`, so the failure
+      came from writing the credential (e.g. a broken ref file). Main was not
+      advanced; CI can resend the passing result after the store recovers.
+    """
+    blob = await _hash_object(repo, json.dumps(credential, sort_keys=True).encode())
+    script = (
+        "start\n"
+        f"update {main_ref} {candidate} {expected_main}\n"
+        f"update {credential_ref} {blob}\n"
+        "prepare\n"
+        "commit\n"
+    )
+    proc = await asyncio.create_subprocess_exec(
+        "git", "-C", repo, "update-ref", "--stdin",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env={k: v for k, v in os.environ.items() if k not in _STRIP_ENV},
+    )
+    await proc.communicate(script.encode())
+    if proc.returncode == 0:
+        return "promoted"
+    current = await read_ref(repo, main_ref)
+    return "main_moved" if current != expected_main else "credential_failed"
+
+
+async def read_credentials(repo: str, prefix: str = CREDENTIAL_PREFIX) -> dict[str, dict]:
+    """Map credential ref name -> decoded JSON payload."""
+    result: dict[str, dict] = {}
+    for ref in await list_refs(repo, prefix):
+        code, out, _ = await _run(repo, "cat-file", "-p", ref)
+        if code != 0:
+            continue
+        try:
+            payload = json.loads(out)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict):
+            result[ref] = payload
+    return result
 
 
 async def delete_ref(repo: str, ref: str) -> None:

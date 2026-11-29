@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
 
-from .models import ReportRequest, SubmitRequest
+from .models import ReleaseCommitsRequest, ReportRequest, SubmitRequest
 from .queue import MergeConflict, MergeQueue, QueueError
 
 
@@ -60,6 +60,7 @@ def create_app(
                 "ci_report": "POST /ci/report",
                 "cancel": "DELETE /queue/{item_id}",
                 "rebuild": "POST /admin/rebuild",
+                "release_commits": "POST /releases/commits",
             },
         }
 
@@ -102,6 +103,35 @@ def create_app(
     @app.post("/admin/rebuild")
     async def rebuild():
         return await mq.rebuild_all()
+
+    @app.post("/releases/commits")
+    async def release_commits_post(req: ReleaseCommitsRequest):
+        """Commits main received from the queue between two release SHAs."""
+        old_sha, new_sha = req.bounds
+        return await _release_commits(old_sha, new_sha)
+
+    @app.get("/releases/commits")
+    async def release_commits_get(
+        old_sha: str | None = None,
+        new_sha: str | None = None,
+        from_sha: str | None = None,
+        to_sha: str | None = None,
+    ):
+        """Query-string variant of POST /releases/commits."""
+        old = old_sha or from_sha
+        new = new_sha or to_sha
+        if not old or not new:
+            raise HTTPException(
+                status_code=422,
+                detail="old_sha and new_sha query parameters are required",
+            )
+        return await _release_commits(old, new)
+
+    async def _release_commits(old_sha: str, new_sha: str):
+        try:
+            return await mq.release_commits(old_sha, new_sha)
+        except QueueError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc))
 
     return app
 

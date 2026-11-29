@@ -27,6 +27,7 @@ curl -s "$BASE/" | python3 -m json.tool
 step "developer branches in the repo"
 git_repo for-each-ref --format='%(refname:short) %(objectname:short)' refs/heads/
 
+MAIN_BEFORE=$(git_repo rev-parse main)
 SHA_MUL=$(git_repo rev-parse feature/multiply)
 SHA_GREET=$(git_repo rev-parse feature/greet)
 
@@ -54,7 +55,15 @@ curl -s -X POST "$BASE/ci/report" -H 'content-type: application/json' \
   -d "{\"item_id\": $ID1, \"candidate\": \"$CAND1\", \"success\": true}" | python3 -m json.tool
 
 step "main after promotion"
-git_repo log --oneline --graph main | head -6
+git_repo log --oneline --graph main | head -6 || true
+
+step "release audit: what did the queue advance between the two releases?"
+MAIN_AFTER=$(git_repo rev-parse main)
+curl -s -X POST "$BASE/releases/commits" -H 'content-type: application/json' \
+  -d "{\"old_sha\": \"$MAIN_BEFORE\", \"new_sha\": \"$MAIN_AFTER\"}" | python3 -m json.tool
+
+step "promotion credentials stored in the repository (survive restarts)"
+git_repo for-each-ref --format='%(refname) -> %(objectname:short)' refs/merge-queue-promoted/
 
 step "final queue state"
 curl -s "$BASE/queue" | python3 -m json.tool

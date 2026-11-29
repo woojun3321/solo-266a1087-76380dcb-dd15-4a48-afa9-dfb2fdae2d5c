@@ -10,6 +10,13 @@ successors whose baseline is unchanged keep their earlier pass. A head
 failure or a merge conflict removes the item, keeps main untouched, and
 rebuilds every successor candidate — old pass records and late reports never
 release a rebuilt candidate.
+
+Every time the queue advances main it records a *promotion credential* under
+refs/merge-queue-promoted/<new-main-sha>. The ref update (main CAS + credential
+write) is a single git ref transaction, so a failed credential write cannot
+leave main advanced and a lost CAS race cannot leave a credential. Because the
+credential lives in the repository's refs it survives restarts and can be
+joined back onto the first-parent history for release auditing.
 """
 from __future__ import annotations
 
@@ -42,6 +49,12 @@ class UnknownCommit(QueueError):
     status_code = 404
 
 
+class UnknownReleaseCommit(UnknownCommit):
+    """A queried release SHA does not resolve to a commit."""
+
+    status_code = 404
+
+
 class DuplicateSubmission(QueueError):
     status_code = 409
 
@@ -60,6 +73,19 @@ class MergeConflict(QueueError):
         )
 
 
+class InvalidReleaseRange(QueueError):
+    """The (from, to) pair cannot be answered for the main branch we read."""
+
+    status_code = 400
+
+
+REASON_MESSAGES = {
+    "unknown_sha": "both SHAs must resolve to commits in the repository",
+    "not_on_main": "both SHAs must be on the first-parent chain of the current main",
+    "reversed_range": "the older SHA must not come after the newer one on main",
+}
+
+
 @dataclass
 class Item:
     id: int
@@ -70,6 +96,7 @@ class Item:
     generation: int = 1  # bumped on every rebuild; stale reports die with the old generation
     submitted_at: float = field(default_factory=time.time)
     detail: str | None = None
+    credential_ref: str | None = None  # set once this item's candidate advanced main
 
     @property
     def ref(self) -> str:
@@ -92,6 +119,8 @@ class MergeQueue:
         self.history: deque[Item] = deque(maxlen=history_limit)
         self.lock = asyncio.Lock()
         self._next_id = 1
+        # Last failure to write a promotion credential (operators only).
+        self.credential_error: str | None = None
 
     # ------------------------------------------------------------------ #
     # lifecycle
@@ -231,17 +260,52 @@ class MergeQueue:
         After the head merges, the next item's direct baseline *is* the new
         main, so an earlier pass on its unchanged candidate carries over and
         the loop can promote a whole chain in one go.
+
+        Each advance is one atomic ref transaction: main moves by CAS *and*
+        the promotion credential is written, or neither happens. A credential
+        write failure therefore leaves main untouched; the item stays passed
+        and a resent CI result retries the advance.
         """
         promoted: list[Item] = []
+        self.credential_error = None
         while self.items and self.items[0].status == PASSED:
             head = self.items[0]
             main = await self.main_sha()
             if head.base != main:
                 break  # main moved underneath us; wait for a rebuild
-            if not await gitops.update_ref(self.repo, self.main_ref, head.candidate, main):
-                break  # lost a compare-and-swap race with an external push
+            credential_ref = f"{gitops.CREDENTIAL_PREFIX}{head.candidate}"
+            credential = {
+                "item_id": head.id,
+                "commit_sha": head.sha,
+                "candidate_sha": head.candidate,
+                "base_sha": main,
+                "promoted_at": time.time(),
+            }
+            outcome = await gitops.promote_with_credential(
+                self.repo,
+                self.main_ref,
+                head.candidate,
+                main,
+                credential_ref,
+                credential,
+            )
+            if outcome == "main_moved":
+                # Lost the CAS: main is no longer the baseline this pass was
+                # earned against. Even if an external actor pointed main at
+                # this very candidate, this report did not promote it and must
+                # not leave a credential behind.
+                break
+            if outcome == "credential_failed":
+                # The ref transaction aborted, so main is untouched. Keep the
+                # item passed so a resent CI result retries the promotion
+                # instead of losing the pass; surface the failure for operators.
+                head.detail = "promotion credential write failed; main not advanced"
+                self.credential_error = head.detail
+                break
             self.items.pop(0)
             head.status = MERGED
+            head.detail = None
+            head.credential_ref = credential_ref
             self.history.append(head)
             await gitops.delete_ref(self.repo, head.ref)
             promoted.append(head)
@@ -293,15 +357,19 @@ class MergeQueue:
                 }
             if success:
                 item.status = PASSED
+                self.credential_error = None
                 promoted = await self._promote()
                 await self._persist()
-                return {
+                result = {
                     "applied": True,
                     "item_id": item_id,
                     "action": "passed",
                     "promoted": [i.id for i in promoted],
                     "main": await self.main_sha(),
                 }
+                if self.credential_error:
+                    result["promotion_error"] = self.credential_error
+                return result
             idx = self.items.index(item)
             await self._remove(item, FAILED, detail or "CI reported failure")
             rebuilt, conflicted = await self._rebuild_from(idx)
@@ -378,6 +446,7 @@ class MergeQueue:
                         "sha": h.sha,
                         "status": h.status,
                         "detail": h.detail,
+                        "credential_ref": h.credential_ref,
                     }
                     for h in reversed(self.history)
                 ],
@@ -394,4 +463,78 @@ class MergeQueue:
                     for n, i in enumerate(self.items)
                     if i.status == QUEUED
                 ],
+            }
+
+    # ------------------------------------------------------------------ #
+    # release audit
+    # ------------------------------------------------------------------ #
+
+    async def release_commits(self, old_sha: str, new_sha: str) -> dict:
+        """List commits the queue advanced main over between two releases.
+
+        The answer is anchored to the main branch observed when the query
+        starts. Both SHAs must be commits on that main's first-parent chain,
+        and `old_sha` must not come after `new_sha`. Commits strictly after
+        `old_sha` through `new_sha` are returned oldest first, each annotated
+        with the promotion credential the queue wrote when it advanced main to
+        that commit (or a null credential when the commit was not promoted by
+        the queue, e.g. a direct push).
+        """
+        async with self.lock:
+            main = await self.main_sha()  # snapshot: everything below uses it
+            old = await gitops.resolve_commit(self.repo, old_sha)
+            new = await gitops.resolve_commit(self.repo, new_sha)
+            if old is None or new is None:
+                missing = old_sha if old is None else new_sha
+                raise UnknownReleaseCommit(
+                    f"{REASON_MESSAGES['unknown_sha']} (not a commit: {missing})"
+                )
+
+            chain = await gitops.first_parent_chain(self.repo, main)
+            position = {sha: n for n, sha in enumerate(chain)}
+            if old not in position or new not in position:
+                raise InvalidReleaseRange(REASON_MESSAGES["not_on_main"])
+            # `chain` is newest-first, so a larger index means an older commit.
+            if position[old] < position[new]:
+                raise InvalidReleaseRange(REASON_MESSAGES["reversed_range"])
+
+            commits = await gitops.first_parent_chain(self.repo, new, stop=old)
+            commits.reverse()  # oldest -> newest
+            credentials = await gitops.read_credentials(self.repo)
+
+            entries = []
+            queue_promoted = 0
+            for sha in commits:
+                payload = credentials.get(f"{gitops.CREDENTIAL_PREFIX}{sha}")
+                if payload is not None and payload.get("candidate_sha") == sha:
+                    credential = {
+                        "item_id": payload.get("item_id"),
+                        "commit_sha": payload.get("commit_sha"),
+                    }
+                    queue_promoted += 1
+                    entries.append(
+                        {
+                            "sha": sha,
+                            "credential": credential,
+                            "item_id": credential["item_id"],
+                            "commit_sha": credential["commit_sha"],
+                        }
+                    )
+                else:
+                    entries.append(
+                        {
+                            "sha": sha,
+                            "credential": None,
+                            "item_id": None,
+                            "commit_sha": None,
+                        }
+                    )
+
+            return {
+                "main": main,
+                "old_sha": old,
+                "new_sha": new,
+                "commits": entries,
+                "count": len(entries),
+                "queue_promoted": queue_promoted,
             }

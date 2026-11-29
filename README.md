@@ -17,12 +17,21 @@ SHA 跑测试并回报结果，服务只在安全时推进主分支。
   该项移出队列，其后的所有候选依次重建。
 - **重建即作废**：重建后的候选是新提交，状态重置为 `queued`——旧候选上的通过记录不会
   带过来；针对旧候选 SHA 的迟到回报会被识别为 `stale candidate` 并忽略。
+- **晋升凭据**：每次队列把主分支推进到某候选时，在同一次 `update-ref` 事务里写入
+  `refs/merge-queue-promoted/<新主分支 SHA>`（内容含队列项编号与原始分支提交 SHA）。
+  主分支推进与凭据写入是原子的：凭据写失败则主分支不推进（候选保持已通过，CI 可重送
+  通过结果重试）；CAS 失败（主分支在竞争中被外部移动，哪怕被指到同一个候选）则整笔事务
+  被拒，绝不留下凭据。凭据存在仓库 refs 里，重启后依然可查，供发布审计使用。
+- **发布审计**：`POST /releases/commits` 传入两次发布的完整提交 SHA，沿主分支第一父链
+  列出旧 SHA 之后、截至新 SHA 的提交（从旧到新），并标注哪些是队列推进的、对应哪个
+  队列项与原始分支提交。查询以开始时刻读到的主分支为准；两个 SHA 必须都在这条第一父链
+  上，且旧 SHA 不得晚于新 SHA，否则拒绝。
 
 ## 快速开始（docker compose）
 
 ```bash
 docker compose up -d --build
-./scripts/demo.sh          # 完整演示：入队 → CI 送测 → 乱序回报 → 链式晋升
+./scripts/demo.sh          # 完整演示：入队 → CI 送测 → 乱序回报 → 链式晋升 → 发布审计
 ```
 
 默认会用 `seed` 一次性容器在命名卷里初始化一个演示仓库（含 `feature/multiply`、
@@ -41,7 +50,7 @@ services:
 
 ```bash
 pip install -r requirements-dev.txt
-python -m pytest                              # 14 个端到端测试
+python -m pytest                              # 28 个端到端测试
 REPO_PATH=/path/to/repo MAIN_BRANCH=main \
   uvicorn app.main:app --reload --port 8000
 ```
@@ -56,6 +65,8 @@ REPO_PATH=/path/to/repo MAIN_BRANCH=main \
 | `GET` | `/queue` | 当前主分支、队列项（含位置/状态/代数）与最近历史 |
 | `DELETE` | `/queue/{id}` | 取消队列项，后续候选自动重建 |
 | `POST` | `/admin/rebuild` | 主分支被外部推送移动后，把整个队列重建到当前主分支上 |
+| `POST` | `/releases/commits` | 发布审计：`{"old_sha", "new_sha"}`（也接受 `from/to`、`from_sha/to_sha`）。返回两次发布之间主分支第一父链上的提交（旧→新），队列推进的提交附 `credential: {item_id, commit_sha}`，其余为 `null`。条件不满足 → `400`，未知提交 → `404` |
+| `GET` | `/releases/commits?old_sha=&new_sha=` | 同上，查询串形式 |
 | `GET` | `/healthz` | 健康检查 |
 
 ### 典型流程
@@ -94,7 +105,8 @@ curl -X POST localhost:8000/ci/report -H 'content-type: application/json' \
 - **确定性候选**：候选提交的作者/提交时间固定为入队时刻，message 只含队列项 id
   与源 SHA——队列未变时重启服务会重建出**相同**的候选 SHA，CI 在途测试不会白费。
 - **持久化**：活跃队列（id、SHA、代数、入队时间）写入 `STATE_PATH`，重启后重建
-  候选；所有项回到 `queued`，通过记录绝不跨越重建生效。
+  候选；所有项回到 `queued`，通过记录绝不跨越重建生效。晋升凭据不依赖
+  `STATE_PATH`，总是保存在仓库的 `refs/merge-queue-promoted/` 下。
 - **主分支被外部移动**：晋升条件（队首基线 == 当前 main）会自动阻止不合规的推进；
   调用 `POST /admin/rebuild` 重新对齐，冲突项按规则移出。
 
